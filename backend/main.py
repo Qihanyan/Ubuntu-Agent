@@ -213,6 +213,32 @@ async def authenticate_ws(websocket: WebSocket) -> str | None:
     return decode_token(msg.token)
 
 
+async def send_text(websocket: WebSocket, text: str) -> None:
+    """不经过模型、直接发一条完整回复（兜底文案用），协议与流式一致：delta + done"""
+    await websocket.send_json({"type": "delta", "content": text})
+    await websocket.send_json({"type": "done"})
+
+
+async def stream_llm(websocket: WebSocket, messages: list[BaseMessage]) -> AIMessage:
+    """
+    逐 token 推给前端（delta），同时拼出完整消息（AIMessageChunk 相加会自动合并 tool_call 片段）。
+    只有真的推送过文字才发 done，这样前端知道这条气泡已结束，下一段文字另起一条。
+    模型决定调工具时 content 通常为空，此时什么都不推。
+    """
+    full = None
+    streamed = False
+    async for chunk in llm_with_tools.astream(messages):
+        full = chunk if full is None else full + chunk
+        if chunk.content:
+            streamed = True
+            await websocket.send_json({"type": "delta", "content": chunk.content})
+    if streamed:
+        await websocket.send_json({"type": "done"})
+    if full is None:
+        return AIMessage(content="")
+    return AIMessage(content=full.content, tool_calls=full.tool_calls)
+
+
 async def run_turn(
     websocket: WebSocket, user_id: str, conn: str, user_input: str, turns: deque
 ) -> list[BaseMessage]:
@@ -223,13 +249,17 @@ async def run_turn(
     history = [m for t in turns for m in t]
     turn: list[BaseMessage] = [HumanMessage(content=user_input)]
 
-    ai_msg = await llm_with_tools.ainvoke([system, *history, *turn])
-    turn.append(ai_msg)
+    ai_msg = await stream_llm(websocket, [system, *history, *turn])
 
     if not ai_msg.tool_calls:
         logger.info(f"[{conn}] 无需调用工具，直接回复")
-        await websocket.send_json({"type": "message", "content": ai_msg.content})
+        if not ai_msg.content:
+            ai_msg = AIMessage(content=FALLBACK_REPLY)
+            await send_text(websocket, FALLBACK_REPLY)
+        turn.append(ai_msg)
         return turn
+
+    turn.append(ai_msg)
 
     logger.info(f"[{conn}] 决定调用工具: {[tc['name'] for tc in ai_msg.tool_calls]}")
 
@@ -257,17 +287,20 @@ async def run_turn(
         turn.append(ToolMessage(content=str(tool_output), tool_call_id=tool_id))
 
     await websocket.send_json({"type": "status", "content": "✍️ 正在斟酌回复..."})
-    final = await llm_with_tools.ainvoke([system, *history, *turn])
+    final = await stream_llm(websocket, [system, *history, *turn])
 
     # 只支持单步工具调用。若模型在总结时又想调工具，丢弃这些调用，
     # 否则历史里会留下没有对应 ToolMessage 的 tool_calls，下一轮 API 会报错
     if final.tool_calls:
         logger.warning(f"[{conn}] 总结阶段模型再次请求工具，已忽略: {[tc['name'] for tc in final.tool_calls]}")
-        final = AIMessage(content=final.content or FALLBACK_REPLY)
+        final = AIMessage(content=final.content)
+    # 已流式推送过的文字不重发；什么都没说时补一句兜底
+    if not final.content:
+        final = AIMessage(content=FALLBACK_REPLY)
+        await send_text(websocket, FALLBACK_REPLY)
 
     turn.append(final)
     logger.info(f"[{conn}] 最终回复: {final.content}")
-    await websocket.send_json({"type": "message", "content": final.content})
     return turn
 
 

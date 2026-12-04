@@ -9,7 +9,7 @@ import logging
 from typing import Annotated, Literal, Union
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from pydantic import Field, ValidationError
+from pydantic import Field
 
 from memory_store import MemoryItem, MemoryStore
 from tools.schemas import OptionalText, StrictModel
@@ -17,17 +17,7 @@ from tools.schemas import OptionalText, StrictModel
 logger = logging.getLogger("music_agent.memory")
 
 EXTRACTOR_PROMPT = """你是一个记忆整理器，负责从一轮对话中提取值得长期记住的信息。
-只输出一个 JSON 对象，不要输出任何其他文字，不要使用 markdown 代码块。
-
-# 输出格式
-{
-  "episode": null 或 {"summary": "...", "user_text": "..."},
-  "preference_ops": [
-    {"op": "add", "text": "...", "user_text": "..."},
-    {"op": "update", "id": "P1", "text": "...", "user_text": "..."},
-    {"op": "delete", "id": "P2"}
-  ]
-}
+通过调用 ExtractionResult 函数提交结果；没有任何需要记录的内容时，episode 传 null，preference_ops 传空数组。
 
 # episode（情景记忆）规则
 - 只记录有语义的对话内容：用户表达的想法、感受、观点、经历、关于自己的信息、聊过的有意义的话题。
@@ -66,35 +56,47 @@ PrefRef = Annotated[str, Field(pattern=r"^P[1-9]\d*$")]
 MemoryText = Annotated[str, Field(min_length=1, max_length=600)]
 
 
+# 用 with_structured_output 时，docstring 和 Field(description=...) 会进入函数定义发给模型，
+# 相当于原来 prompt 里"输出格式"那一段
+_USER_TEXT_DESC = "用户原话中有语义的部分，逐字截取，不要改写；没有则为空字符串"
+
+
 class Episode(StrictModel):
-    summary: MemoryText
-    user_text: OptionalText(2000) = ""
+    """一条情景记忆"""
+    summary: MemoryText = Field(description="现代汉语、第三人称（\"用户……\"）的客观陈述，一到两句")
+    user_text: OptionalText(2000) = Field(default="", description=_USER_TEXT_DESC)
 
 
 class AddPreference(StrictModel):
+    """新增一条偏好"""
     op: Literal["add"]
-    text: MemoryText
-    user_text: OptionalText(2000) = ""
+    text: MemoryText = Field(description="偏好的简短陈述，例如\"喜欢古风歌曲，尤其是河图\"")
+    user_text: OptionalText(2000) = Field(default="", description=_USER_TEXT_DESC)
 
 
 class UpdatePreference(StrictModel):
+    """合并、加强或修正一条已有偏好"""
     op: Literal["update"]
-    id: PrefRef
-    text: MemoryText
-    user_text: OptionalText(2000) = ""
+    id: PrefRef = Field(description="已有偏好的编号，如 P1")
+    text: MemoryText = Field(description="更新后的完整偏好陈述")
+    user_text: OptionalText(2000) = Field(default="", description=_USER_TEXT_DESC)
 
 
 class DeletePreference(StrictModel):
+    """删除一条已不成立的偏好"""
     op: Literal["delete"]
-    id: PrefRef
+    id: PrefRef = Field(description="已有偏好的编号，如 P2")
 
 
 PreferenceOp = Annotated[Union[AddPreference, UpdatePreference, DeletePreference], Field(discriminator="op")]
 
 
 class ExtractionResult(StrictModel):
-    episode: Episode | None = None
-    preference_ops: list[PreferenceOp] = Field(default_factory=list, max_length=10)
+    """提交本轮对话的记忆提取结果"""
+    episode: Episode | None = Field(default=None, description="情景记忆；不需要记录时为 null")
+    preference_ops: list[PreferenceOp] = Field(
+        default_factory=list, max_length=10, description="对偏好的增、改、删操作；没有则为空数组"
+    )
 
 
 def _render_turn(turn: list[BaseMessage], prefs: list[MemoryItem], ref_map: dict[str, str]) -> str:
@@ -120,17 +122,15 @@ def _render_turn(turn: list[BaseMessage], prefs: list[MemoryItem], ref_map: dict
     return "\n".join(lines)
 
 
-def parse_extraction(text: str) -> ExtractionResult:
-    """截取最外层的 {...}（容忍模型在前后多写的文字），再按 ExtractionResult 严格校验。"""
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end <= start:
-        raise ValueError("输出中没有 JSON 对象")
-    return ExtractionResult.model_validate_json(text[start : end + 1])
-
-
 class MemoryExtractor:
     def __init__(self, llm, store: MemoryStore) -> None:
-        self._llm = llm      # 不绑定工具、temperature=0 的 LLM
+        # llm：不绑定工具、temperature=0 的 LLM。
+        # function_calling：DeepSeek 不支持 response_format=json_schema。
+        # 返回值经过 ExtractionResult 严格校验，任何字段不合规整轮作废。
+        # include_raw=True：解析失败时不抛异常，返回 {"raw", "parsed", "parsing_error"}，方便记日志
+        self._llm = llm.with_structured_output(
+            ExtractionResult, method="function_calling", include_raw=True
+        )
         self._store = store
 
     async def process_turn(self, user_id: str, turn: list[BaseMessage]) -> None:
@@ -138,14 +138,14 @@ class MemoryExtractor:
         # 给 LLM 看短编号（P1、P2…），避免它抄错长 id
         ref_map = {f"P{i + 1}": p.id for i, p in enumerate(prefs)}
 
-        resp = await self._llm.ainvoke([
+        out = await self._llm.ainvoke([
             SystemMessage(content=EXTRACTOR_PROMPT),
             HumanMessage(content=_render_turn(turn, prefs, ref_map)),
         ])
-        try:
-            result = parse_extraction(str(resp.content))
-        except (ValueError, ValidationError) as e:
-            logger.warning(f"[{user_id}] 记忆提取结果不合规，本轮不写入: {e} | 原始输出: {resp.content!r}")
+
+        result: ExtractionResult | None = out["parsed"]
+        if out["parsing_error"] or result is None:
+            logger.warning(f"[{user_id}] 记忆提取结果不合规，本轮不写入: {out['parsing_error']} | 原始输出: {out['raw']!r}")
             return
 
         if result.episode:

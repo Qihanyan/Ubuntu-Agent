@@ -54,7 +54,7 @@
    ```
    收到 `{"type": "auth_ok"}` 后才能发聊天消息（聊天消息仍然是纯文本）。
    鉴权失败时服务端以关闭码 `4401` 断开，前端应跳转回登录页。
-3. **新的消息类型**：除原有的 `status`、`message` 外，新增 `error`（本轮处理失败）。
+3. **消息类型**：`status`（进度提示）、`delta`（回复的流式片段，追加到当前气泡）、`done`（当前气泡结束，之后的 `delta` 另起一条）、`error`（本轮处理失败）。AI 回复不再使用 `message` 类型。
 4. **记忆页面**（请求头 `Authorization: Bearer <token>`）：
    - `GET /api/memories` → `{"preferences": [...], "episodes": [...]}`，每条含 `id`、`summary`、`user_text`、`created_at`、`updated_at`
    - `DELETE /api/memories/{id}` → 删除单条

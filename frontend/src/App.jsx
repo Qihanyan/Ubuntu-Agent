@@ -82,6 +82,8 @@ function LoginForm({ onLogin }) {
   );
 }
 
+const endStreaming = (msgs) => msgs.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+
 function Chat({ token, onLogout }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
@@ -107,8 +109,21 @@ function Chat({ token, onLogout }) {
         setConnected(true);
       } else if (data.type === 'status') {
         setStatus(data.content);
+      } else if (data.type === 'delta') {
+        // 流式片段：追加到正在生成的那条气泡，没有就新建一条
+        setStatus('');
+        setMessages((prev) => {
+          const last = prev[prev.length - 1];
+          if (last?.role === 'assistant' && last.streaming) {
+            return [...prev.slice(0, -1), { ...last, content: last.content + data.content }];
+          }
+          return [...prev, { role: 'assistant', content: data.content, streaming: true }];
+        });
+      } else if (data.type === 'done') {
+        setMessages(endStreaming);
       } else if (data.type === 'message' || data.type === 'error') {
-        setMessages((prev) => [...prev, { role: 'assistant', content: data.content }]);
+        // 出错时先结束正在生成的气泡，避免错误文案被拼进去
+        setMessages((prev) => [...endStreaming(prev), { role: 'assistant', content: data.content }]);
         setStatus('');
       }
     };
