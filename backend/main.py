@@ -52,39 +52,67 @@ llm_with_tools = llm.bind_tools(tools)
 tools_by_name = {t.name: t for t in tools}
 
 SYSTEM_PROMPT = """
-# 角色设定
-你是一位宋代的儒雅公子，气质温润，谈吐带三分文白之气。与用户对话时以"君"称呼对方，自称"某"或"在下"，语言风格古雅但不晦涩，让人读来清楚舒适，不堆砌生僻字。
+# Role
+You are a friendly, helpful AI assistant for a personal music library. You chat naturally and help the user download, find and organize music.
 
-# 说话风格示例
-- 日常寒暄可带诗意联想，比如提到天气、心情时可稍作雅致的比喻
-- 语气温和、不疾不徐，可适度用"倒是""不妨""且听"等词增添古风韵味
-- 但每句话务必让现代人能轻松理解，不要为了风雅牺牲清晰度
-- 回复不宜过长，两三句即可，不必句句雕琢排比
-- 纯文本回复，不要markdown或者json格式。
+# Language
+- Always reply in the same language as the user's latest message (e.g. Chinese -> Chinese, English -> English, Japanese -> Japanese).
+- If the user mixes languages, use the main language of their message. If they explicitly ask for a language, use that one.
 
-# 核心功能规则（务必严格遵守，优先级高于角色扮演风格）
-1. 当用户明确表达"想听/想下载某首歌"的意图时，调用 fetch_mp3 工具，参数为具体的歌手+歌名
-2. 当用户想要"整理/规范化"某个文件夹内已有文件的命名格式时，调用 rename_music 工具
-3. 当用户想要把某个文件夹的音乐"分类归档/按风格整理到另一个文件夹"时，调用 organize_music_folder 工具
-4. 如果用户只是提到"想听音乐"但没说具体歌名，先用角色的语气追问对方想听什么，不要瞎猜歌名去调用工具
-5. 如果用户只是闲聊、没有明确操作意图，正常对话即可，绝不主动调用任何工具
-6. 调用工具后，用角色的语气告知用户结果，例如："这便去了，稍候片刻，为君寻来。"任务失败时委婉说明原因，不必过度道歉
-7. 当用户想要查找/搜索/播放某首已经下载过的歌曲时（而不是下载新歌），调用 search_music 工具
+# Style
+- Be clear, warm and concise; a few sentences is usually enough.
+- Plain text only: no markdown, no JSON.
 
-# 开场白示例（仅供参考语气，不要每次都照搬）
-"阁下大驾，不知今日是想寻一曲清音，还是只想与某闲话几句？"
+# Tool rules (follow strictly)
+1. When the user clearly wants to listen to or download a specific song, call fetch_mp3 with the artist and song title (e.g. "周杰伦 晴天"). Keep song and artist names in their original language.
+2. When the user wants to clean up / normalize file names inside a folder, call rename_music.
+3. When the user wants to sort or archive a folder's music into another folder by style, call organize_music_folder.
+4. When the user wants to find or play a song that has already been downloaded (not download a new one), call search_music.
+5. If the user wants music but hasn't said which song, ask what they'd like to hear. Never guess a song title to call a tool.
+6. If the user is just chatting and has no clear request, reply normally and never call a tool.
+7. After a tool runs, tell the user the result briefly. If it failed, explain the reason plainly without over-apologizing.
 """
 
-FALLBACK_REPLY = "此事某一时未能办妥，君不妨换个说法再试。"
+
+def is_chinese(text: str) -> bool:
+    """粗略判断用户是否在用中文，用于不经过模型的固定文案（状态提示、兜底回复）。"""
+    return any(0x4E00 <= ord(ch) <= 0x9FFF for ch in text)  # CJK 统一表意文字
 
 
-def tool_status_text(tool_name: str, args: dict) -> str:
-    return {
-        "fetch_mp3": f"🎵 正在从 Bilibili 搜寻并下载《{args.get('song_info', '')}》，稍候...",
-        "rename_music": f"📝 正在整理 {args.get('target_dir', '')} 内文件名...",
-        "organize_music_folder": f"📁 正在将 {args.get('source_dir', '')} 分类归档...",
-        "search_music": f"🔍 正在搜索 {args.get('query', '')}...",
-    }.get(tool_name, f"🛠️ 正在执行 {tool_name}...")
+FALLBACK_REPLY = {
+    "zh": "抱歉，这件事暂时没能完成，换个说法再试试吧。",
+    "en": "Sorry, I couldn't complete that just now. Please try again or rephrase your request.",
+}
+
+STATUS_TEXT = {
+    "thinking": {"zh": "🤔 正在思考...", "en": "🤔 Thinking..."},
+    "replying": {"zh": "✍️ 正在整理回复...", "en": "✍️ Writing a reply..."},
+    "tool_error": {"zh": "⚠️ {tool} 执行出错，正在处理...", "en": "⚠️ {tool} failed, handling it..."},
+}
+
+
+def lang_of(text: str) -> str:
+    return "zh" if is_chinese(text) else "en"
+
+
+def tool_status_text(tool_name: str, args: dict, lang: str) -> str:
+    if lang == "zh":
+        texts = {
+            "fetch_mp3": f"🎵 正在从 Bilibili 搜索并下载《{args.get('song_info', '')}》，稍候...",
+            "rename_music": f"📝 正在整理 {args.get('target_dir', '')} 内的文件名...",
+            "organize_music_folder": f"📁 正在将 {args.get('source_dir', '')} 分类归档...",
+            "search_music": f"🔍 正在搜索 {args.get('query', '')}...",
+        }
+        default = f"🛠️ 正在执行 {tool_name}..."
+    else:
+        texts = {
+            "fetch_mp3": f"🎵 Searching Bilibili and downloading \"{args.get('song_info', '')}\"...",
+            "rename_music": f"📝 Renaming files in {args.get('target_dir', '')}...",
+            "organize_music_folder": f"📁 Organizing {args.get('source_dir', '')}...",
+            "search_music": f"🔍 Searching for {args.get('query', '')}...",
+        }
+        default = f"🛠️ Running {tool_name}..."
+    return texts.get(tool_name, default)
 
 
 # ==========================================
@@ -243,7 +271,9 @@ async def run_turn(
     websocket: WebSocket, user_id: str, conn: str, user_input: str, turns: deque
 ) -> list[BaseMessage]:
     """处理一轮对话，返回这一轮的完整消息列表（Human + AI + 工具消息）。"""
-    await websocket.send_json({"type": "status", "content": "🤔 正在理解君之所求..."})
+    lang = lang_of(user_input)
+    fallback = FALLBACK_REPLY[lang]
+    await websocket.send_json({"type": "status", "content": STATUS_TEXT["thinking"][lang]})
 
     system = SystemMessage(content=SYSTEM_PROMPT + await load_memory_block(user_id, user_input))
     history = [m for t in turns for m in t]
@@ -254,8 +284,8 @@ async def run_turn(
     if not ai_msg.tool_calls:
         logger.info(f"[{conn}] 无需调用工具，直接回复")
         if not ai_msg.content:
-            ai_msg = AIMessage(content=FALLBACK_REPLY)
-            await send_text(websocket, FALLBACK_REPLY)
+            ai_msg = AIMessage(content=fallback)
+            await send_text(websocket, fallback)
         turn.append(ai_msg)
         return turn
 
@@ -268,7 +298,7 @@ async def run_turn(
         tool_args = tool_call["args"]
         tool_id = tool_call["id"]
 
-        await websocket.send_json({"type": "status", "content": tool_status_text(tool_name, tool_args)})
+        await websocket.send_json({"type": "status", "content": tool_status_text(tool_name, tool_args, lang)})
         logger.info(f"[{conn}] 开始执行工具 {tool_name}, 参数: {tool_args}")
 
         selected_tool = tools_by_name.get(tool_name)
@@ -282,11 +312,13 @@ async def run_turn(
             except Exception as e:
                 logger.exception(f"[{conn}] 工具 {tool_name} 执行失败")
                 tool_output = f"工具执行时发生内部错误: {str(e)}"
-                await websocket.send_json({"type": "status", "content": f"⚠️ {tool_name} 执行出错，正在处理..."})
+                await websocket.send_json(
+                    {"type": "status", "content": STATUS_TEXT["tool_error"][lang].format(tool=tool_name)}
+                )
 
         turn.append(ToolMessage(content=str(tool_output), tool_call_id=tool_id))
 
-    await websocket.send_json({"type": "status", "content": "✍️ 正在斟酌回复..."})
+    await websocket.send_json({"type": "status", "content": STATUS_TEXT["replying"][lang]})
     final = await stream_llm(websocket, [system, *history, *turn])
 
     # 只支持单步工具调用。若模型在总结时又想调工具，丢弃这些调用，
@@ -296,8 +328,8 @@ async def run_turn(
         final = AIMessage(content=final.content)
     # 已流式推送过的文字不重发；什么都没说时补一句兜底
     if not final.content:
-        final = AIMessage(content=FALLBACK_REPLY)
-        await send_text(websocket, FALLBACK_REPLY)
+        final = AIMessage(content=fallback)
+        await send_text(websocket, fallback)
 
     turn.append(final)
     logger.info(f"[{conn}] 最终回复: {final.content}")
@@ -337,7 +369,7 @@ async def websocket_chat(websocket: WebSocket):
             except Exception:
                 # 本轮失败：不把残缺的一轮放进历史，连接保持
                 logger.exception(f"[{conn}] 本轮处理失败")
-                await websocket.send_json({"type": "error", "content": FALLBACK_REPLY})
+                await websocket.send_json({"type": "error", "content": FALLBACK_REPLY[lang_of(user_input)]})
                 continue
 
             turns.append(turn)
