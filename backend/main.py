@@ -143,7 +143,7 @@ def build_memory_block(prefs: list[MemoryItem], episodes: list[MemoryItem]) -> s
         "请自然地运用，不要生硬复述，也不要声称自己在查看记录。",
     ]
     if prefs:
-        lines.append("## 用户偏好")
+        lines.append("## 用户信息与偏好")
         lines += [f"- {p.summary}" for p in prefs]
     if episodes:
         lines.append("## 可能相关的过往对话")
