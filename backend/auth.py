@@ -20,7 +20,10 @@ def validate_config() -> None:
     if len(settings.JWT_SECRET) < 32:
         raise RuntimeError("环境变量 MUSIC_AGENT_JWT_SECRET 未设置或太短（至少 32 字符）")
     if not settings.USERS:
-        raise RuntimeError("settings.USERS 为空，至少配置一个用户")
+        raise RuntimeError(
+            f"没有可登录的用户（读取的文件：{settings.USERS_FILE}）。"
+            "请运行 sudo .venv/bin/python manage_users.py add <用户名>"
+        )
     for name, hashed in settings.USERS.items():
         if not USERNAME_RE.match(name):
             raise RuntimeError(f"用户名 {name!r} 不合法：只能用小写字母、数字、_、-，3~32 位")

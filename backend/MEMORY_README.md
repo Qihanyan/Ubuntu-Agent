@@ -10,7 +10,7 @@
 | `embedding.py` | 调用 Ollama 的 bge-m3 | 新增 |
 | `memory_store.py` | Chroma 存储，每用户一个 collection | 新增 |
 | `memory_extractor.py` | 每轮结束后用 LLM 提取记忆 | 新增 |
-| `manage_users.py` | 生成密码哈希、JWT 密钥 | 新增 |
+| `manage_users.py` | 添加用户/改密码、生成 JWT 密钥 | 新增 |
 | `deploy/` | Ollama 的 docker-compose、Nginx 配置片段 | 新增 |
 
 `config.py` 和 `tools/` 不需要改动。
@@ -32,9 +32,10 @@
    ```bash
    python manage_users.py secret
    ```
-5. 为每个用户生成密码哈希，粘贴到 `settings.py` 的 `USERS`：
+5. 添加用户（写入仓库外的 `/etc/hyan/users.json`，git pull/reset 不会覆盖；路径可用 `MUSIC_AGENT_USERS_FILE` 改）：
    ```bash
-   python manage_users.py hash
+   sudo .venv/bin/python manage_users.py add marina   # 再次运行即修改密码
+   .venv/bin/python manage_users.py list
    ```
 6. 设置 `MUSIC_AGENT_ALLOWED_ORIGINS`（前端域名，逗号分隔）。
 7. 把 `deploy/nginx-music-agent.conf` 加进 Nginx 的 443 server 块，配好证书。
@@ -64,7 +65,7 @@
 
 | # | 需求 | 实现位置 |
 |---|---|---|
-| 1 | 硬编码用户、bcrypt 哈希、JWT 密钥在环境变量 | `settings.USERS`、`auth.py`；启动时 `validate_config` 检查 |
+| 1 | 用户文件（仓库外）、bcrypt 哈希、JWT 密钥在环境变量 | `settings.USERS_FILE`、`auth.py`；启动时 `validate_config` 检查 |
 | 2 | HTTP 登录换 JWT | `POST /api/login` |
 | 3 | WebSocket 第一条消息鉴权，5 秒超时 | `authenticate_ws` |
 | 4–5 | HTTPS/WSS，只暴露一个入口 | `deploy/nginx-music-agent.conf`；uvicorn 只监听本机 |

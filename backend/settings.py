@@ -2,16 +2,30 @@
 记忆与鉴权相关配置。
 原有的 config.py（ONE_API_BASE_URL / ONE_API_KEY / N8N 等）保持不变，这里只放新增项。
 """
+import json
 import os
 
 # ==========================================
-# 用户（硬编码，只存 bcrypt 哈希）
+# 用户（只存 bcrypt 哈希，放在仓库之外，git pull / reset 不会覆盖）
 # ==========================================
-# 生成哈希：python manage_users.py hash
+# 文件格式：{"marina": "$2b$12$..."}
+# 添加用户或改密码：sudo .venv/bin/python manage_users.py add <用户名>
 # 用户名只能用小写字母、数字、下划线、连字符，3~32 位（会被用作 Chroma collection 名的一部分）
-USERS: dict[str, str] = {
-    # "marina": "$2b$12$..........................................................",
-}
+USERS_FILE = os.environ.get("MUSIC_AGENT_USERS_FILE", "/etc/hyan/users.json")
+
+
+def _load_users(path: str) -> dict[str, str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+        raise RuntimeError(f"{path} 格式错误，应为 {{\"用户名\": \"bcrypt 哈希\"}}")
+    return data
+
+
+USERS: dict[str, str] = _load_users(USERS_FILE)
 
 # ==========================================
 # JWT
