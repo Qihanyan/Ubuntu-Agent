@@ -7,11 +7,13 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from pydantic import Field, ValidationError
 
+import audio
 import settings
 from auth import LoginRateLimiter, create_token, decode_token, require_user, validate_config, verify_password
 from config import ONE_API_BASE_URL, ONE_API_KEY
@@ -21,8 +23,8 @@ from memory_store import MemoryItem, MemoryStore
 from tools.download import fetch_mp3_tool
 from tools.organize import OrganizeFolderTool
 from tools.rename import RenameFileTool
-from tools.schemas import StrictModel
-from tools.search import SearchMusicTool
+from tools.schemas import StrictModel, format_tool_validation_error
+from tools.search import SearchMusicInput, SearchMusicTool, find_tracks, format_tracks
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,7 +73,7 @@ You are a friendly, helpful AI assistant for a personal music library. You chat 
 1. When the user clearly wants to listen to or download a specific song, call fetch_mp3 with the artist and song title (e.g. "周杰伦 晴天"). Keep song and artist names in their original language.
 2. When the user wants to clean up / normalize file names inside a folder, call rename_music.
 3. When the user wants to sort or archive a folder's music into another folder by style, call organize_music_folder.
-4. When the user wants to find or play a song that has already been downloaded (not download a new one), call search_music.
+4. When the user wants to find, locate or play a song that has already been downloaded (not download a new one), call search_music. Set autoplay=true only when the user wants to listen right now (e.g. "play X"); for "find / where is X" leave it false. The results appear in the page's player as a playable list with each song's location, so just tell the user what was found and where; never paste links.
 5. If the user wants music but hasn't said which song, ask what they'd like to hear. Never guess a song title to call a tool.
 6. If the user is just chatting and has no clear request, reply normally and never call a tool.
 7. After a tool runs, tell the user the result briefly. If it failed, explain the reason plainly without over-apologizing.
@@ -183,6 +185,22 @@ app.add_middleware(
 )
 
 
+# ---------- 页面内播放 ----------
+@app.get("/api/audio/{root}/{rel_path:path}")
+async def get_audio(root: str, rel_path: str, u: str, exp: int, sig: str):
+    """签名校验通过才返回文件；FileResponse 支持 Range 请求，前端可以拖动进度条。"""
+    if not audio.verify(u, root, rel_path, exp, sig):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="播放链接无效或已过期，请重新搜索")
+    path = audio.resolve_file(root, rel_path)
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+    return FileResponse(
+        path,
+        media_type=audio.MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
@@ -271,6 +289,27 @@ async def stream_llm(websocket: WebSocket, messages: list[BaseMessage]) -> AIMes
     return AIMessage(content=full.content, tool_calls=full.tool_calls)
 
 
+async def run_search_music(websocket: WebSocket, user_id: str, conn: str, tool_args: dict) -> str:
+    """
+    和其他工具一样校验参数、把文字结果交给 LLM；另外把带签名播放链接的歌曲列表推给前端。
+    LLM 只看到歌名和位置，链接不进对话历史（会过期，也没必要让模型复述）。
+    """
+    try:
+        args = SearchMusicInput.model_validate(tool_args)
+    except ValidationError as e:
+        return format_tool_validation_error(e)
+    total, tracks = await asyncio.to_thread(find_tracks, args.query)
+    logger.info(f"[{conn}] search_music 命中 {total} 首: {args.query!r}")
+    await websocket.send_json({
+        "type": "tracks",
+        "query": args.query,
+        "total": total,
+        "autoplay": args.autoplay,
+        "items": [audio.track_payload(user_id, t) for t in tracks],
+    })
+    return format_tracks(args.query, total, tracks)
+
+
 async def run_turn(
     websocket: WebSocket, user_id: str, conn: str, user_input: str, turns: deque
 ) -> list[BaseMessage]:
@@ -306,7 +345,9 @@ async def run_turn(
         logger.info(f"[{conn}] 开始执行工具 {tool_name}, 参数: {tool_args}")
 
         selected_tool = tools_by_name.get(tool_name)
-        if not selected_tool:
+        if tool_name == "search_music":
+            tool_output = await run_search_music(websocket, user_id, conn, tool_args)
+        elif not selected_tool:
             logger.warning(f"[{conn}] 未找到工具: {tool_name}")
             tool_output = f"未找到名为 {tool_name} 的工具"
         else:

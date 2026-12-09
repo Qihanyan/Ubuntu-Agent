@@ -34,6 +34,12 @@ USERS: dict[str, str] = _load_users(USERS_FILE)
 LLM_TIMEOUT_SECONDS = float(os.environ.get("MUSIC_AGENT_LLM_TIMEOUT", "60"))
 
 # ==========================================
+# 页面内播放
+# ==========================================
+# 播放链接有效期（秒）。过期后重新搜索即可拿到新链接
+AUDIO_URL_TTL_SECONDS = 6 * 3600
+
+# ==========================================
 # JWT
 # ==========================================
 # 生成密钥：python manage_users.py secret ，然后写入环境变量（systemd 的 Environment= 或 .env）
