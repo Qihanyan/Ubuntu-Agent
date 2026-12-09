@@ -28,6 +28,12 @@ def _load_users(path: str) -> dict[str, str]:
 USERS: dict[str, str] = _load_users(USERS_FILE)
 
 # ==========================================
+# 大模型调用
+# ==========================================
+# 单次请求超时（秒）。不设的话 OpenAI 客户端默认 10 分钟且重试 2 次，模型服务挂了页面会一直卡在"思考中"
+LLM_TIMEOUT_SECONDS = float(os.environ.get("MUSIC_AGENT_LLM_TIMEOUT", "60"))
+
+# ==========================================
 # JWT
 # ==========================================
 # 生成密钥：python manage_users.py secret ，然后写入环境变量（systemd 的 Environment= 或 .env）

@@ -38,6 +38,8 @@ llm = ChatOpenAI(
     openai_api_base=ONE_API_BASE_URL,
     openai_api_key=ONE_API_KEY,
     temperature=0.1,
+    timeout=settings.LLM_TIMEOUT_SECONDS,
+    max_retries=1,
 )
 # 记忆提取专用：不绑定工具，temperature=0 让输出更稳定
 extract_llm = ChatOpenAI(
@@ -45,6 +47,8 @@ extract_llm = ChatOpenAI(
     openai_api_base=ONE_API_BASE_URL,
     openai_api_key=ONE_API_KEY,
     temperature=0,
+    timeout=settings.LLM_TIMEOUT_SECONDS,
+    max_retries=1,
 )
 
 tools = [fetch_mp3_tool, RenameFileTool(), OrganizeFolderTool(), SearchMusicTool()]
