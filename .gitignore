@@ -8,3 +8,7 @@
 ./credential.json
 /config.py
 ./config.py
+# Bilibili 登录凭据与 cookie（任何目录都不提交）
+credential.json
+cookies.txt
+/music/.venv
