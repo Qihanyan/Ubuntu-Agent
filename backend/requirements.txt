@@ -4,6 +4,7 @@ langchain-openai
 langchain-core
 requests
 websockets
+yt-dlp  # fetch_mp3 下载用；B 站反爬常变，定期 pip install -U yt-dlp
 
 langchain-openai
 langchain-core
