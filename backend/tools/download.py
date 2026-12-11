@@ -77,12 +77,24 @@ def _ydl_options() -> Any:  # yt-dlp 的类型桩把参数写成 TypedDict，这
         "no_warnings": True,
         "noprogress": True,
         "logger": _YtdlpLogger(),
+        # 不写 ~/.cache/yt-dlp：systemd 沙箱下 home 往往是只读的，这里也用不到缓存
+        "cachedir": False,
     }
-    if COOKIES_FILE.is_file():
-        opts["cookiefile"] = str(COOKIES_FILE)
-    else:
-        logger.warning(f"未找到 B 站 cookie 文件 {COOKIES_FILE}，匿名搜索可能被 412 拦截")
     return opts
+
+
+def _load_cookies(ydl: yt_dlp.YoutubeDL) -> None:
+    """
+    只读地加载 cookie。不能用 cookiefile 参数：yt-dlp 退出时会把 cookie 写回这个文件，
+    而 cookies.txt 在 home 下，systemd 的 ProtectHome=read-only 让它只读，会报 Errno 30。
+    """
+    if not COOKIES_FILE.is_file():
+        logger.warning(f"未找到 B 站 cookie 文件 {COOKIES_FILE}，匿名搜索可能被 412 拦截")
+        return
+    try:
+        ydl.cookiejar.load(str(COOKIES_FILE), ignore_discard=True, ignore_expires=True)
+    except OSError as e:
+        logger.warning(f"读取 cookie 文件 {COOKIES_FILE} 失败，改为匿名请求: {e}")
 
 
 def _explain(error: Exception) -> str:
@@ -91,6 +103,9 @@ def _explain(error: Exception) -> str:
     if "412" in msg:
         return ("B 站拦截了请求（HTTP 412）。通常是 cookie 过期或 yt-dlp 太旧："
                 "运行 music/refresh_bcookie.py 刷新 cookie，或 pip install -U yt-dlp。")
+    if "Read-only file system" in msg or "Errno 30" in msg:
+        return (f"保存失败：服务器文件系统只读（{msg}）。"
+                "通常是后端的 systemd 服务没有把下载目录加进 ReadWritePaths。")
     if "ffmpeg" in msg.lower() or "ffprobe" in msg.lower():
         return "转码失败：服务器上找不到 ffmpeg，需要先安装。"
     return f"下载失败：{msg}"
@@ -108,9 +123,14 @@ def fetch_mp3_tool(song_info: str) -> str:
         return "下载失败：服务器上找不到 ffmpeg，需要先安装。"
     if not DOWNLOAD_DIR.is_dir():
         return f"下载失败：下载目录 {DOWNLOAD_DIR} 不存在。"
+    # 先检查能不能写，免得下载几分钟后才在保存时失败（只读挂载时 access 会返回 False）
+    if not os.access(DOWNLOAD_DIR, os.W_OK):
+        return (f"下载失败：后端进程没有 {DOWNLOAD_DIR} 的写权限（目录只读或权限不足）。"
+                "如果后端跑在 systemd 下，检查 ProtectSystem/ProtectHome，并把该目录加进 ReadWritePaths。")
 
     try:
         with yt_dlp.YoutubeDL(_ydl_options()) as ydl:
+            _load_cookies(ydl)
             # 先只搜索、不下载，拿到第一条结果
             result = ydl.extract_info(f"bilisearch1:{song_info}", download=False)
             entries = [e for e in (result or {}).get("entries") or [] if e]
@@ -132,7 +152,7 @@ def fetch_mp3_tool(song_info: str) -> str:
         logger.info(f"下载完成: {mp3_path}")
         return f"下载完成：「{title}」已保存为 {mp3_path.name}（{DOWNLOAD_DIR}）。现在可以用 search_music 播放。"
 
-    except DownloadError as e:
+    except (DownloadError, OSError) as e:
         logger.warning(f"下载失败 {song_info}: {e}")
         return _explain(e)
 
